@@ -23,8 +23,8 @@ class SearchController extends Controller
             'categories' => $results['categories']->map(fn ($category): array => [
                 'id' => $category->id,
                 'name' => $category->name,
-                'path' => $category->breadcrumbTrail()->pluck('name')->implode(' / '),
-                'url' => $category->catalogUrl(),
+                'path' => $category->search_path ?: $category->breadcrumbTrail()->pluck('name')->implode(' / '),
+                'url' => $category->search_url ?: $category->catalogUrl(),
             ])->all(),
             'products' => $results['products']->map(fn ($product): array => [
                 'id' => $product->id,

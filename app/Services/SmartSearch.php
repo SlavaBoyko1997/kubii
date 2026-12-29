@@ -4,7 +4,9 @@ namespace App\Services;
 
 use App\Models\Category;
 use App\Models\Product;
+use App\Support\CatalogCache;
 use App\Support\Locale;
+use App\Support\ProductBrand;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
@@ -37,14 +39,18 @@ class SmartSearch
                 'products' => collect(),
                 'categories' => collect(),
                 'corrected' => null,
+                'brand' => null,
             ];
         }
 
         $tokenGroups = $this->tokenGroups($normalized);
-        $candidates = $this->productCandidates($tokenGroups);
+        $brand = $this->matchedBrand($normalized);
+        $candidates = $brand
+            ? $this->brandProductCandidates($brand['name'])
+            : $this->productCandidates($tokenGroups);
         $learning = $this->learningScores($normalized);
 
-        $products = $candidates
+        $scored = $candidates
             ->map(fn (Product $product): array => [
                 'item' => $product,
                 'score' => $this->productScore($product, $normalized, $tokenGroups)
@@ -52,31 +58,237 @@ class SmartSearch
             ])
             ->filter(fn (array $candidate): bool => $candidate['score'] >= 22)
             ->sortByDesc('score')
-            ->take($productLimit)
-            ->pluck('item')
             ->values();
 
-        $categories = $this->categoryCandidates()
-            ->map(fn (Category $category): array => [
-                'item' => $category,
-                'score' => $this->textScore(
-                    $this->normalize($category->breadcrumbTrail()->pluck('name')->implode(' ')),
-                    $normalized,
-                    $tokenGroups,
-                ) + min(35, (int) ($learning['category'][$category->id] ?? 0) * 4),
-            ])
-            ->filter(fn (array $candidate): bool => $candidate['score'] >= 22)
-            ->sortByDesc('score')
-            ->take($categoryLimit)
-            ->pluck('item')
-            ->values();
+        $products = $this->shouldDiversify($tokenGroups, $scored, $brand)
+            ? $this->diversifyByCategory($scored, $productLimit)
+            : $scored->take($productLimit)->pluck('item')->values();
+
+        $categories = $brand
+            ? $this->brandCategories($brand, $categoryLimit)
+            : $this->categoryCandidates()
+                ->map(fn (Category $category): array => [
+                    'item' => $category,
+                    'score' => $this->textScore(
+                        $this->normalize($category->breadcrumbTrail()->pluck('name')->implode(' ')),
+                        $normalized,
+                        $tokenGroups,
+                    ) + min(35, (int) ($learning['category'][$category->id] ?? 0) * 4),
+                ])
+                ->filter(fn (array $candidate): bool => $candidate['score'] >= 22)
+                ->sortByDesc('score')
+                ->take($categoryLimit)
+                ->pluck('item')
+                ->values();
 
         return [
             'query' => $normalized,
             'products' => $products,
             'categories' => $categories,
             'corrected' => $this->correctionLabel($normalized, $tokenGroups),
+            'brand' => $brand,
         ];
+    }
+
+    /**
+     * @return array{name: string, slug: string, products_count: int}|null
+     */
+    private function matchedBrand(string $normalized): ?array
+    {
+        if ($normalized === '' || str_contains($normalized, ' ')) {
+            return null;
+        }
+
+        if ($this->queryLooksLikeCategory($normalized)) {
+            return null;
+        }
+
+        $cache = app(CatalogCache::class);
+
+        return $cache->brandByName($normalized)
+            ?? $cache->brandBySlug(ProductBrand::slug($normalized));
+    }
+
+    private function queryLooksLikeCategory(string $normalized): bool
+    {
+        foreach ($this->categoryCandidates() as $category) {
+            $name = $this->normalize((string) $category->name);
+
+            if ($name === '' || mb_strlen($normalized) < 4) {
+                continue;
+            }
+
+            if (
+                $name === $normalized
+                || str_starts_with($name, $normalized)
+                || str_starts_with($normalized, $name)
+                || str_contains(' '.$name.' ', ' '.$normalized.' ')
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function sqlitePhpCandidates(array $tokenGroups): Collection
+    {
+        $products = Product::query()
+            ->where('is_active', true)
+            ->visibleInCatalog()
+            ->with(['category.parentRecursive'])
+            ->select([
+                'id', 'category_id', 'name', 'name_ru', 'slug', 'slug_ru', 'sku', 'brand', 'model',
+                'price', 'sale_price', 'discount_percent', 'stock', 'image_url', 'image_path',
+                'is_active', 'is_featured', 'variant_group_id', 'is_primary_variant', 'is_visible_in_catalog',
+            ])
+            ->orderByDesc('is_featured')
+            ->orderByRaw('CASE WHEN stock > 0 THEN 0 ELSE 1 END')
+            ->limit(500)
+            ->get()
+            ->filter(function (Product $product) use ($tokenGroups): bool {
+                $haystack = $this->normalize(implode(' ', array_filter([
+                    $product->name,
+                    $product->name_ru,
+                    $product->brand,
+                    $product->model,
+                    $product->sku,
+                ])));
+
+                foreach ($tokenGroups as $group) {
+                    $matched = false;
+
+                    foreach ($group as $term) {
+                        if ($term !== '' && str_contains($haystack, $this->normalize($term))) {
+                            $matched = true;
+                            break;
+                        }
+                    }
+
+                    if (! $matched) {
+                        return false;
+                    }
+                }
+
+                return true;
+            })
+            ->values();
+
+        return $this->mapToCatalogRepresentatives($products);
+    }
+
+    private function brandProductCandidates(string $brandName): Collection
+    {
+        return Product::query()
+            ->where('is_active', true)
+            ->visibleInCatalog()
+            ->whereRaw('LOWER(brand) = ?', [mb_strtolower($brandName)])
+            ->with(['category.parentRecursive'])
+            ->select([
+                'id', 'category_id', 'name', 'name_ru', 'slug', 'slug_ru', 'sku', 'brand', 'model',
+                'price', 'sale_price', 'discount_percent', 'stock', 'image_url', 'image_path',
+                'is_active', 'is_featured', 'variant_group_id', 'is_primary_variant', 'is_visible_in_catalog',
+            ])
+            ->orderByDesc('is_featured')
+            ->orderByRaw('CASE WHEN stock > 0 THEN 0 ELSE 1 END')
+            ->limit(500)
+            ->get();
+    }
+
+    /**
+     * @param  array{name: string, slug: string, products_count: int}  $brand
+     */
+    private function brandCategories(array $brand, int $limit): Collection
+    {
+        $counts = Product::query()
+            ->where('is_active', true)
+            ->visibleInCatalog()
+            ->whereRaw('LOWER(brand) = ?', [mb_strtolower($brand['name'])])
+            ->selectRaw('category_id, COUNT(*) as products_count')
+            ->groupBy('category_id')
+            ->orderByDesc('products_count')
+            ->limit($limit)
+            ->pluck('products_count', 'category_id');
+
+        if ($counts->isEmpty()) {
+            return collect();
+        }
+
+        $filter = ProductBrand::slug($brand['name']);
+
+        return Category::query()
+            ->whereKey($counts->keys())
+            ->where('is_active', true)
+            ->with('parentRecursive')
+            ->get()
+            ->sortByDesc(fn (Category $category): int => (int) ($counts[$category->id] ?? 0))
+            ->values()
+            ->each(function (Category $category) use ($brand, $filter): void {
+                $category->setAttribute('search_url', $category->catalogUrl(['filter' => $filter]));
+                $category->setAttribute('search_path', $brand['name'].' · '.$category->breadcrumbTrail()->pluck('name')->implode(' / '));
+            });
+    }
+
+    /**
+     * @param  Collection<int, array{item: Product, score: float|int}>  $scored
+     * @param  array{name: string, slug: string, products_count: int}|null  $brand
+     */
+    private function shouldDiversify(array $tokenGroups, Collection $scored, ?array $brand): bool
+    {
+        if ($scored->count() < 2) {
+            return false;
+        }
+
+        $categoryCount = $scored
+            ->map(fn (array $candidate): int => (int) ($candidate['item']->category_id ?? 0))
+            ->unique()
+            ->count();
+
+        if ($categoryCount < 2) {
+            return false;
+        }
+
+        return $brand !== null || count($tokenGroups) === 1;
+    }
+
+    /**
+     * @param  Collection<int, array{item: Product, score: float|int}>  $scored
+     * @return Collection<int, Product>
+     */
+    private function diversifyByCategory(Collection $scored, int $limit): Collection
+    {
+        $groups = $scored
+            ->groupBy(fn (array $candidate): int => (int) ($candidate['item']->category_id ?? 0))
+            ->map(fn (Collection $group): Collection => $group->sortByDesc('score')->values())
+            ->sortByDesc(fn (Collection $group): float => (float) ($group->first()['score'] ?? 0));
+
+        $picked = collect();
+        $round = 0;
+
+        while ($picked->count() < $limit) {
+            $added = false;
+
+            foreach ($groups as $group) {
+                if (! isset($group[$round])) {
+                    continue;
+                }
+
+                $picked->push($group[$round]['item']);
+                $added = true;
+
+                if ($picked->count() >= $limit) {
+                    break;
+                }
+            }
+
+            if (! $added) {
+                break;
+            }
+
+            $round++;
+        }
+
+        return $picked->values();
     }
 
     public function normalize(string $value): string
@@ -127,7 +339,7 @@ class SmartSearch
 
     private function productCandidates(array $tokenGroups): Collection
     {
-        $cacheKey = 'smart-search:candidates:v2:'.Locale::current().':'.sha1(
+        $cacheKey = 'smart-search:candidates:v3:'.Locale::current().':'.sha1(
             json_encode($tokenGroups, JSON_UNESCAPED_UNICODE)
         );
         $ids = Cache::remember(
@@ -196,27 +408,27 @@ class SmartSearch
                 ->flatMap(fn (string $match): Collection => DB::table('product_search')
                     ->whereRaw('product_search MATCH ?', [$match])
                     ->orderByRaw('bm25(product_search, 0, 7, 4, 4, 8)')
-                    ->limit(140)
+                    ->limit(400)
                     ->pluck('product_id'))
                 ->map(fn ($id): int => (int) $id)
                 ->unique()
-                ->take(240)
+                ->take(500)
                 ->all();
 
-            if ($ids === []) {
-                return collect();
+            if ($ids !== []) {
+                return $this->mapToCatalogRepresentatives(Product::query()
+                    ->whereKey($ids)
+                    ->where('is_active', true)
+                    ->with(['category.parentRecursive'])
+                    ->select([
+                        'id', 'category_id', 'name', 'name_ru', 'slug', 'slug_ru', 'sku', 'brand', 'model',
+                        'price', 'sale_price', 'discount_percent', 'stock', 'image_url', 'image_path',
+                        'is_active', 'is_featured', 'variant_group_id', 'is_primary_variant', 'is_visible_in_catalog',
+                    ])
+                    ->get());
             }
 
-            return $this->mapToCatalogRepresentatives(Product::query()
-                ->whereKey($ids)
-                ->where('is_active', true)
-                ->with(['category.parentRecursive'])
-                ->select([
-                    'id', 'category_id', 'name', 'name_ru', 'slug', 'slug_ru', 'sku', 'brand', 'model',
-                    'price', 'sale_price', 'discount_percent', 'stock', 'image_url', 'image_path',
-                    'is_active', 'is_featured', 'variant_group_id', 'is_primary_variant', 'is_visible_in_catalog',
-                ])
-                ->get());
+            return $this->sqlitePhpCandidates($tokenGroups);
         }
 
         if (DB::getDriverName() === 'mysql') {
@@ -229,11 +441,11 @@ class SmartSearch
                     ->where('is_active', true)
                     ->whereRaw("MATCH({$columns}) AGAINST (? IN BOOLEAN MODE)", [$match])
                     ->orderByRaw("MATCH({$columns}) AGAINST (? IN BOOLEAN MODE) DESC", [$match])
-                    ->limit(140)
+                    ->limit(400)
                     ->pluck('id'))
                 ->map(fn ($id): int => (int) $id)
                 ->unique()
-                ->take(240)
+                ->take(500)
                 ->all();
 
             return $this->mapToCatalogRepresentatives(Product::query()
@@ -265,14 +477,16 @@ class SmartSearch
                     $prefixNeedle = '%'.addcslashes($prefix, '%_\\').'%';
 
                     $query->orWhere(function (Builder $query) use ($needle, $prefixNeedle): void {
+                        $nameColumn = Locale::isRussian() ? 'name_ru' : 'name';
+
                         $query
-                            ->where(Locale::isRussian() ? 'name_ru' : 'name', 'like', $needle)
-                            ->orWhere('name', 'like', $needle)
-                            ->orWhere('brand', 'like', $needle)
-                            ->orWhere('model', 'like', $needle)
-                            ->orWhere('sku', 'like', $needle)
-                            ->orWhere(Locale::isRussian() ? 'name_ru' : 'name', 'like', $prefixNeedle)
-                            ->orWhere('name', 'like', $prefixNeedle);
+                            ->whereRaw('LOWER('.$nameColumn.') LIKE ?', [mb_strtolower($needle)])
+                            ->orWhereRaw('LOWER(name) LIKE ?', [mb_strtolower($needle)])
+                            ->orWhereRaw('LOWER(brand) LIKE ?', [mb_strtolower($needle)])
+                            ->orWhereRaw('LOWER(model) LIKE ?', [mb_strtolower($needle)])
+                            ->orWhereRaw('LOWER(sku) LIKE ?', [mb_strtolower($needle)])
+                            ->orWhereRaw('LOWER('.$nameColumn.') LIKE ?', [mb_strtolower($prefixNeedle)])
+                            ->orWhereRaw('LOWER(name) LIKE ?', [mb_strtolower($prefixNeedle)]);
                     });
                 }
             });
@@ -281,7 +495,7 @@ class SmartSearch
         return $this->mapToCatalogRepresentatives($query
             ->orderByDesc('is_featured')
             ->orderByRaw('CASE WHEN stock > 0 THEN 0 ELSE 1 END')
-            ->limit(180)
+            ->limit(400)
             ->get());
     }
 

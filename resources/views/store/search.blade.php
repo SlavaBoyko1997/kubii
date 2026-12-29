@@ -25,9 +25,9 @@
             @if($categories->isNotEmpty())
                 <div class="search-page-categories">
                     @foreach($categories as $category)
-                        <a href="{{ $category->catalogUrl() }}" data-search-result data-search-type="category" data-search-id="{{ $category->id }}" data-search-query="{{ $query }}">
+                        <a href="{{ $category->search_url ?: $category->catalogUrl() }}" data-search-result data-search-type="category" data-search-id="{{ $category->id }}" data-search-query="{{ $query }}">
                             <x-heroicon-o-squares-2x2 />
-                            <span><strong>{{ $category->name }}</strong><small>{{ $category->breadcrumbTrail()->pluck('name')->implode(' / ') }}</small></span>
+                            <span><strong>{{ $category->name }}</strong><small>{{ $category->search_path ?: $category->breadcrumbTrail()->pluck('name')->implode(' / ') }}</small></span>
                         </a>
                     @endforeach
                 </div>
